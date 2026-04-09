@@ -1,0 +1,9 @@
+Reports are generated here after each test run.
+This directory is gitignored except for this placeholder file.
+
+After running tests, you will find:
+allure-results/ — raw Allure data (run: npm run report:generate to build HTML)
+allure-report/ — generated Allure HTML report
+html/ — HTML Nice reporter output (report.html)
+junit/ — JUnit XML files for CI integration
+screenshots/ — Failure screenshots (auto-captured on test failure)

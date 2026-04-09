@@ -1,0 +1,353 @@
+# ═══════════════════════════════════════════════════════════════════════════════
+# Mobile E2E — GitHub Actions CI/CD Pipeline
+#
+# Triggers:
+#   • Pull Request  → runs Smoke suite on Android emulator
+#   • Nightly (2AM) → runs Regression suite on Android emulator
+#   • Manual        → choose platform + suite
+#
+# Artifacts exported:
+#   • HTML report   (reports/html/)
+#   • Allure results (reports/allure-results/)
+#   • JUnit XML     (reports/junit/)
+#   • Screenshots   (reports/screenshots/)
+# ═══════════════════════════════════════════════════════════════════════════════
+
+name: Mobile E2E Tests
+
+on:
+  # ─── Smoke on every PR ───────────────────────────────────────────────────
+  pull_request:
+    branches: [main, develop, "release/**"]
+    types: [opened, synchronize, reopened]
+
+  # ─── Nightly regression ──────────────────────────────────────────────────
+  schedule:
+    - cron: "0 2 * * *" # 02:00 UTC daily
+
+  # ─── Manual dispatch ─────────────────────────────────────────────────────
+  workflow_dispatch:
+    inputs:
+      platform:
+        description: "Target platform"
+        required: true
+        default: android
+        type: choice
+        options: [android, ios]
+      suite:
+        description: "Test suite"
+        required: true
+        default: smoke
+        type: choice
+        options: [smoke, regression, critical]
+      environment:
+        description: "Test environment"
+        required: true
+        default: staging
+        type: choice
+        options: [dev, staging]
+
+# ─── Defaults ───────────────────────────────────────────────────────────────
+env:
+  NODE_VERSION: "20"
+  JAVA_VERSION: "17"
+  APPIUM_VERSION: "3.2.2"
+  DEFAULT_SUITE: ${{ github.event_name == 'pull_request' && 'smoke' || 'regression' }}
+  DEFAULT_PLATFORM: android
+  TEST_ENV: ${{ github.event.inputs.environment || 'staging' }}
+
+# ─── Jobs ───────────────────────────────────────────────────────────────────
+jobs:
+  # ───────────────────────────────────────────────────────────────────────────
+  # Android E2E
+  # ───────────────────────────────────────────────────────────────────────────
+  android-e2e:
+    name: Android E2E (${{ github.event.inputs.suite || (github.event_name == 'pull_request' && 'smoke' || 'regression') }})
+    runs-on: ubuntu-latest
+    if: >
+      github.event_name == 'schedule' ||
+      github.event_name == 'pull_request' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.platform == 'android')
+    timeout-minutes: 60
+    steps:
+      # ── Checkout ──────────────────────────────────────────────────────────
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      # ── Java (required for Android SDK / Appium) ────────────────────────
+      - name: Setup Java ${{ env.JAVA_VERSION }}
+        uses: actions/setup-java@v4
+        with:
+          java-version: ${{ env.JAVA_VERSION }}
+          distribution: temurin
+
+      # ── Node.js ────────────────────────────────────────────────────────
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      # ── Install dependencies ───────────────────────────────────────────
+      - name: Install npm dependencies
+        run: npm ci
+
+      # ── Install Appium + drivers ────────────────────────────────────────
+      - name: Install Appium and drivers
+        run: |
+          npm install -g appium@${{ env.APPIUM_VERSION }}
+          appium driver install uiautomator2
+          appium driver list --installed
+
+      # ── Android SDK / Emulator ──────────────────────────────────────────
+      - name: Enable KVM (hardware acceleration)
+        run: |
+          echo 'KERNEL=="kvm", GROUP="kvm", MODE="0666", OPTIONS+="static_node=kvm"' \
+            | sudo tee /etc/udev/rules.d/99-kvm4all.rules
+          sudo udevadm control --reload-rules
+          sudo udevadm trigger --name-match=kvm
+
+      - name: Setup Android SDK
+        uses: android-actions/setup-android@v3
+
+      - name: Install Android emulator packages
+        run: |
+          sdkmanager --install \
+            "emulator" \
+            "platform-tools" \
+            "platforms;android-33" \
+            "system-images;android-33;google_apis;x86_64"
+          echo "no" | avdmanager create avd \
+            -n "Pixel_7_API_33" \
+            -k "system-images;android-33;google_apis;x86_64" \
+            -d "pixel_7" \
+            --force
+
+      - name: Start Android emulator
+        uses: reactivecircus/android-emulator-runner@v2
+        with:
+          api-level: 33
+          target: google_apis
+          arch: x86_64
+          profile: pixel_7
+          avd-name: Pixel_7_API_33
+          disable-animations: true
+          emulator-options: >
+            -no-window
+            -no-audio
+            -no-boot-anim
+            -gpu swiftshader_indirect
+          script: echo "Emulator booted"
+
+      # ── Install app under test ─────────────────────────────────────────
+      - name: Download APK artifact
+        # Replace this section with your actual APK download step.
+        # Example: download from a build artifact, S3, or Firebase App Distribution.
+        run: |
+          echo "==> Placeholder: download or build APK here"
+          # adb install path/to/app.apk
+
+      # ── Appium server (background) ──────────────────────────────────────
+      - name: Start Appium server
+        run: |
+          appium --allow-insecure chromedriver_autodownload \
+                 --relaxed-security \
+                 --log appium.log &
+          sleep 5
+          curl -s http://localhost:4723/status | grep -q '"ready":true' && \
+            echo "Appium is ready" || (cat appium.log && exit 1)
+
+      # ── Run tests ─────────────────────────────────────────────────────
+      - name: Run Android E2E tests
+        env:
+          TEST_ENV: ${{ env.TEST_ENV }}
+          ANDROID_DEVICE_NAME: emulator-5554
+          ANDROID_PLATFORM_VERSION: "13.0"
+          ANDROID_APP_PACKAGE: ${{ secrets.ANDROID_APP_PACKAGE }}
+          ANDROID_APP_ACTIVITY: ${{ secrets.ANDROID_APP_ACTIVITY }}
+          TEST_USER_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
+          TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+          TESTRAIL_PUSH: ${{ github.event_name != 'pull_request' && 'true' || 'false' }}
+          TESTRAIL_HOST: ${{ secrets.TESTRAIL_HOST }}
+          TESTRAIL_USER: ${{ secrets.TESTRAIL_USER }}
+          TESTRAIL_API_KEY: ${{ secrets.TESTRAIL_API_KEY }}
+          TESTRAIL_PROJECT_ID: ${{ secrets.TESTRAIL_PROJECT_ID }}
+          TESTRAIL_SUITE_ID: ${{ secrets.TESTRAIL_SUITE_ID }}
+          PLATFORM: android
+        run: |
+          SUITE="${{ github.event.inputs.suite || env.DEFAULT_SUITE }}"
+          npm run test:android:${SUITE} || TEST_FAILED=true
+          if [[ "${TEST_FAILED:-false}" == "true" ]]; then
+            echo "TEST_FAILED=true" >> $GITHUB_ENV
+          fi
+
+      # ── Appium logs on failure ─────────────────────────────────────────
+      - name: Upload Appium server log on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: appium-server-log
+          path: appium.log
+          retention-days: 7
+
+      # ── Generate Allure HTML report ─────────────────────────────────────
+      - name: Generate Allure report
+        if: always()
+        run: |
+          npm install -g allure-commandline
+          allure generate reports/allure-results \
+            --clean \
+            -o reports/allure-report || true
+
+      # ── Upload reports ─────────────────────────────────────────────────
+      - name: Upload HTML report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: html-report-android-${{ github.run_number }}
+          path: reports/html/
+          retention-days: 30
+
+      - name: Upload Allure report
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: allure-report-android-${{ github.run_number }}
+          path: reports/allure-report/
+          retention-days: 30
+
+      - name: Upload JUnit XML
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: junit-xml-android-${{ github.run_number }}
+          path: reports/junit/
+          retention-days: 30
+
+      - name: Upload failure screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: screenshots-android-${{ github.run_number }}
+          path: reports/screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
+
+      # ── Publish JUnit results ──────────────────────────────────────────
+      - name: Publish JUnit test results
+        if: always()
+        uses: EnricoMi/publish-unit-test-result-action@v2
+        with:
+          files: reports/junit/**/*.xml
+          check_name: Android E2E Results
+          comment_mode: always
+
+      # ── Fail job if tests failed ───────────────────────────────────────
+      - name: Fail job if tests failed
+        if: env.TEST_FAILED == 'true'
+        run: exit 1
+
+  # ───────────────────────────────────────────────────────────────────────────
+  # iOS E2E — macOS runner (manual + nightly only)
+  # ───────────────────────────────────────────────────────────────────────────
+  ios-e2e:
+    name: iOS E2E (${{ github.event.inputs.suite || 'regression' }})
+    runs-on: macos-14
+    if: >
+      github.event_name == 'schedule' ||
+      (github.event_name == 'workflow_dispatch' && github.event.inputs.platform == 'ios')
+    timeout-minutes: 90
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js ${{ env.NODE_VERSION }}
+        uses: actions/setup-node@v4
+        with:
+          node-version: ${{ env.NODE_VERSION }}
+          cache: npm
+
+      - name: Install npm dependencies
+        run: npm ci
+
+      - name: Install Appium and XCUITest driver
+        run: |
+          npm install -g appium@${{ env.APPIUM_VERSION }}
+          appium driver install xcuitest
+          appium driver list --installed
+
+      - name: Select Xcode version
+        run: sudo xcode-select -s /Applications/Xcode_15.2.app/Contents/Developer
+
+      - name: Boot iOS Simulator
+        env:
+          IOS_DEVICE_NAME: ${{ secrets.IOS_DEVICE_NAME || 'iPhone 15' }}
+          IOS_PLATFORM_VERSION: ${{ secrets.IOS_PLATFORM_VERSION || '17.2' }}
+        run: bash scripts/start-ios-simulator.sh "$IOS_DEVICE_NAME" "$IOS_PLATFORM_VERSION"
+
+      - name: Install app on simulator
+        run: |
+          echo "==> Placeholder: install .app on simulator"
+          # xcrun simctl install booted path/to/MyApp.app
+
+      - name: Start Appium server
+        run: |
+          appium --allow-insecure chromedriver_autodownload \
+                 --relaxed-security \
+                 --log appium.log &
+          sleep 8
+
+      - name: Run iOS E2E tests
+        env:
+          TEST_ENV: ${{ env.TEST_ENV }}
+          IOS_DEVICE_NAME: ${{ secrets.IOS_DEVICE_NAME || 'iPhone 15' }}
+          IOS_PLATFORM_VERSION: ${{ secrets.IOS_PLATFORM_VERSION || '17.2' }}
+          IOS_BUNDLE_ID: ${{ secrets.IOS_BUNDLE_ID }}
+          TEST_USER_EMAIL: ${{ secrets.TEST_USER_EMAIL }}
+          TEST_USER_PASSWORD: ${{ secrets.TEST_USER_PASSWORD }}
+          TESTRAIL_PUSH: "true"
+          TESTRAIL_HOST: ${{ secrets.TESTRAIL_HOST }}
+          TESTRAIL_USER: ${{ secrets.TESTRAIL_USER }}
+          TESTRAIL_API_KEY: ${{ secrets.TESTRAIL_API_KEY }}
+          TESTRAIL_PROJECT_ID: ${{ secrets.TESTRAIL_PROJECT_ID }}
+          TESTRAIL_SUITE_ID: ${{ secrets.TESTRAIL_SUITE_ID }}
+          PLATFORM: ios
+        run: |
+          SUITE="${{ github.event.inputs.suite || 'regression' }}"
+          npm run test:ios:${SUITE} || TEST_FAILED=true
+          if [[ "${TEST_FAILED:-false}" == "true" ]]; then
+            echo "TEST_FAILED=true" >> $GITHUB_ENV
+          fi
+
+      - name: Generate Allure report
+        if: always()
+        run: |
+          npm install -g allure-commandline
+          allure generate reports/allure-results --clean -o reports/allure-report || true
+
+      - name: Upload reports
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: reports-ios-${{ github.run_number }}
+          path: |
+            reports/html/
+            reports/allure-report/
+            reports/junit/
+            reports/screenshots/
+          retention-days: 30
+
+      - name: Publish JUnit test results
+        if: always()
+        uses: EnricoMi/publish-unit-test-result-action/macos@v2
+        with:
+          files: reports/junit/**/*.xml
+          check_name: iOS E2E Results
+
+      - name: Stop iOS Simulator
+        if: always()
+        run: bash scripts/stop-ios-simulator.sh all
+
+      - name: Fail job if tests failed
+        if: env.TEST_FAILED == 'true'
+        run: exit 1
